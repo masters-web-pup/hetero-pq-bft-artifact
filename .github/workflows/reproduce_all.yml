@@ -1,0 +1,119 @@
+name: HETERO-PQ-BFT Single-Host Reproducibility & IEEE TIFS Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  reproduce-and-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools, kernel netem modules, Python & TeX Live
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build git libssl-dev \
+            iproute2 linux-modules-extra-$(uname -r) util-linux \
+            python3 python3-pip python3-venv \
+            texlive-latex-base texlive-latex-recommended texlive-latex-extra \
+            texlive-science texlive-publishers texlive-fonts-recommended \
+            poppler-utils
+          sudo modprobe sch_netem || true
+          sudo modprobe veth || true
+          mkdir -p artifacts paper/generated
+
+      - name: Record exact host CPU, kernel, and compiler metadata
+        run: |
+          {
+            echo "=== HOST METADATA ==="
+            date -u
+            uname -a
+            lscpu
+            gcc --version | head -n 1
+            python3 --version
+          } | tee artifacts/host_metadata.txt
+
+      - name: Build liboqs 0.16.0 and liboqs 0.17.0-rc1 on the SAME host
+        run: |
+          set -euo pipefail
+          for VER in 0.16.0 0.17.0-rc1; do
+            git clone --depth 1 --branch "$VER" https://github.com/open-quantum-safe/liboqs.git "/tmp/liboqs-$VER"
+            cmake -S "/tmp/liboqs-$VER" -B "/tmp/build-$VER" -GNinja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_SHARED_LIBS=ON \
+              -DCMAKE_INSTALL_PREFIX="/opt/liboqs-$VER" \
+              -DOQS_DIST_BUILD=OFF \
+              -DOQS_BUILD_ONLY_LIB=ON \
+              -DOQS_ENABLE_SIG_STFL_LMS=ON \
+              -DOQS_HAZARDOUS_EXPERIMENTAL_ENABLE_SIG_STFL_KEY_SIG_GEN=ON
+            ninja -C "/tmp/build-$VER" -j"$(nproc)"
+            sudo ninja -C "/tmp/build-$VER" install
+          done
+
+      - name: Setup Python environment
+        run: |
+          python3 -m venv .venv
+          source .venv/bin/activate
+          pip install --upgrade pip numpy scipy matplotlib
+
+      - name: Run pinned-core (taskset -c 0) single-host microbenchmarks (0.16.0 & 0.17.0-rc1)
+        run: |
+          source .venv/bin/activate
+          taskset -c 0 python3 scripts/bench_single_host.py \
+            --lib-dir /opt/liboqs-0.16.0/lib \
+            --version 0.16.0 --trials 300 \
+            --out artifacts/bench_0160.csv
+          taskset -c 0 python3 scripts/bench_single_host.py \
+            --lib-dir /opt/liboqs-0.17.0-rc1/lib \
+            --version 0.17.0-rc1 --trials 300 \
+            --out artifacts/bench_0170rc1.csv
+
+      - name: Run Warm-Window & Cold-Start Linux tc netem packet-loss sweep (0.0%–1.0%)
+        run: |
+          chmod +x scripts/netem_warm_cold.sh
+          sudo bash scripts/netem_warm_cold.sh artifacts/netem_warm_cold.csv
+
+      - name: Run full 3-phase f=5 (27-process) HotStuff prototype over tc netem
+        run: |
+          source .venv/bin/activate
+          sudo env PATH="$PATH" LD_LIBRARY_PATH="/opt/liboqs-0.17.0-rc1/lib" \
+            python3 scripts/proto_3phase_netem.py \
+            --lib /opt/liboqs-0.17.0-rc1/lib/liboqs.so \
+            --rounds 30 --out artifacts/proto_f5_3phase.csv
+
+      - name: Run 100-seed fixed-topology simulator, export LaTeX macros & vector figures
+        run: |
+          source .venv/bin/activate
+          python3 scripts/sim_and_export.py \
+            --bench artifacts/bench_0170rc1.csv \
+            --netem artifacts/netem_warm_cold.csv \
+            --proto artifacts/proto_f5_3phase.csv \
+            --out-macros paper/generated/results_macros.tex \
+            --out-figs paper/generated
+
+      - name: Compile IEEE TIFS PDF and assert 0 errors & <= 13 pages
+        run: |
+          cd paper
+          pdflatex -interaction=nonstopmode -halt-on-error main.tex
+          pdflatex -interaction=nonstopmode -halt-on-error main.tex
+          PAGES=$(pdfinfo main.pdf | awk '/Pages:/ {print $2}')
+          echo "Compiled IEEE TIFS page count: $PAGES pages"
+          if [ "$PAGES" -gt 13 ]; then
+            echo "ERROR: Page count ($PAGES) exceeds IEEE TIFS 13-page initial limit!"
+            exit 1
+          fi
+
+      - name: Upload all raw CSVs, vector PDFs, metadata & compiled paper
+        uses: actions/upload-artifact@v4
+        with:
+          name: hetero-pq-bft-tifs-artifact
+          path: |
+            artifacts/
+            paper/main.pdf
+            paper/generated/
